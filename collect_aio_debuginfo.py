@@ -314,6 +314,30 @@ def _discover_save_dirs():
 		_add('User_Downloads', os.path.join(up, 'Downloads'))
 		_add('User_Home', up)
 
+	if os.name != 'nt':
+		for xk in ('XDG_DESKTOP_DIR', 'XDG_DOWNLOAD_DIR'):
+			xv = os.environ.get(xk)
+			if xv:
+				_add(f'env_{xk}', xv.replace('$HOME', up or ''))
+		udirs = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.join(up or '', '.config'), 'user-dirs.dirs')
+		if os.path.isfile(udirs):
+			try:
+				with open(udirs, encoding='utf-8', errors='replace') as f:
+					for ln in f:
+						m = re.match(r'^\s*(XDG_DESKTOP_DIR|XDG_DOWNLOAD_DIR)\s*=\s*"?([^"\r\n]+)"?', ln)
+						if m:
+							val = m.group(2).replace('$HOME', up or '')
+							_add(f'xdg_{m.group(1)}', val)
+			except Exception:
+				pass
+		for cmd_arg, lbl in (('DESKTOP', 'xdg_cmd_desktop'), ('DOWNLOAD', 'xdg_cmd_download')):
+			try:
+				r = subprocess.run(['xdg-user-dir', cmd_arg], capture_output=True, text=True, timeout=2)
+				if r.returncode == 0 and r.stdout.strip():
+					_add(lbl, r.stdout.strip())
+			except Exception:
+				pass
+
 	_add('nova3_engines', _ENGINES_DIR)
 	_add('Temp', tempfile.gettempdir())
 
@@ -634,12 +658,20 @@ def _collect_env_and_python(deep=True):
 		env_info['modules'] = mods
 
 		py_list = {}
-		for cmd in (['py', '-0p'], ['where', 'python']):
+		cmds = (['py', '-0p'], ['where', 'python']) if os.name == 'nt' else (['which', '-a', 'python3', 'python'],)
+		for cmd in cmds:
 			try:
 				r = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
 				py_list[' '.join(cmd)] = (r.stdout or r.stderr).strip()[:1000]
 			except Exception as e:
 				py_list[' '.join(cmd)] = f'err:{e}'
+		if os.name != 'nt':
+			env_info['sandbox'] = {
+				'flatpak_id': os.environ.get('FLATPAK_ID', ''),
+				'flatpak_info': os.path.isfile('/.flatpak-info'),
+				'snap_name': os.environ.get('SNAP_NAME', ''),
+				'xdg_config_home': os.environ.get('XDG_CONFIG_HOME', ''),
+			}
 		env_info['other_pythons'] = py_list
 
 	return env_info
@@ -652,8 +684,18 @@ def _collect_qbt_ini():
 		if base:
 			cands.append(os.path.join(base, 'qBittorrent', 'qBittorrent.ini'))
 	up = os.environ.get('USERPROFILE') or os.path.expanduser('~')
+	xdg_cfg = os.environ.get('XDG_CONFIG_HOME')
+	if xdg_cfg:
+		cands.append(os.path.join(xdg_cfg, 'qBittorrent', 'qBittorrent.conf'))
+		cands.append(os.path.join(xdg_cfg, 'qBittorrent', 'qBittorrent.ini'))
 	if up:
 		cands.append(os.path.join(up, '.config', 'qBittorrent', 'qBittorrent.conf'))
+		cands.append(os.path.join(up, '.var', 'app', 'org.qbittorrent.qBittorrent', 'config', 'qBittorrent', 'qBittorrent.conf'))
+		cands.append(os.path.join(up, 'Library', 'Preferences', 'qBittorrent', 'qBittorrent.ini'))
+		cands.append(os.path.join(up, 'Library', 'Preferences', 'qBittorrent', 'qBittorrent.conf'))
+	snap_ud = os.environ.get('SNAP_USER_DATA')
+	if snap_ud:
+		cands.append(os.path.join(snap_ud, '.config', 'qBittorrent', 'qBittorrent.conf'))
 	for p in cands:
 		res['paths_checked'].append(p)
 		if not os.path.isfile(p):
