@@ -1,4 +1,4 @@
-#VERSION: 1.0.0
+#VERSION: 1.0.1
 #NAME: Collect AiO DebugInfo (Search any word to build report)
 #DESCRIPTION: Voluntary diagnostic collector for !AiO! Search (saves report locally and uploads to support worker)
 #AUTHOR: Alexey Efimov
@@ -44,6 +44,7 @@ except Exception:
 		print('|'.join((link, name, size, seeds, leech, eng, desc, pub)), flush=True)
 
 _DIAG_WORKER = 'https://collect-aio-debuginfo.workacc2026-oai.workers.dev'
+_DIAG_MIRRORS = ('https://dht.pp.ua/diag', _DIAG_WORKER)
 _AIO_WORKER2 = 'https://aio-worker2.workacc2026-oai.workers.dev'
 _GITHUB_RAW_VER = 'https://raw.githubusercontent.com/OAI-Author/AiO/main/version.json'
 _UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
@@ -117,7 +118,7 @@ def _sha256_file(path, max_bytes=4 * 1024 * 1024):
 		return f'err:{e}'
 
 
-def _http_fetch(url, post_json=None, timeout=4.0, max_bytes=1024 * 1024, insecure=False):
+def _http_fetch(url, post_json=None, timeout=4.0, max_bytes=1024 * 1024, insecure=False, relax_strict=False):
 	t0 = time.monotonic()
 	res = {
 		'url': url,
@@ -132,6 +133,10 @@ def _http_fetch(url, post_json=None, timeout=4.0, max_bytes=1024 * 1024, insecur
 	}
 	try:
 		ctx = ssl.create_default_context()
+		if relax_strict or insecure:
+			strict_flag = getattr(ssl, 'VERIFY_X509_STRICT', 0)
+			if strict_flag:
+				ctx.verify_flags &= ~strict_flag
 		if insecure:
 			ctx.check_hostname = False
 			ctx.verify_mode = ssl.CERT_NONE
@@ -380,23 +385,46 @@ def _submit_to_worker(stage, py_ver, os_info, summary, report_text, meta, timeou
 		'meta': meta,
 		'report_text': report_text[:250000],
 	}
-	r = _http_fetch(_DIAG_WORKER + '/submit', post_json=payload, timeout=timeout, max_bytes=65536)
-	out = {
+	attempts = []
+	last_out = {
 		'ok': False,
-		'status': r['status'],
-		'ms': r['ms'],
-		'error': r['error'],
+		'status': None,
+		'ms': 0,
+		'error': 'no_mirrors',
 		'code': '',
+		'endpoint': '',
+		'relax_strict': False,
+		'attempts': attempts,
 	}
-	if r['ok']:
-		try:
-			j = json.loads(r['data'].decode('utf-8'))
-			out['response'] = j
-			out['ok'] = bool(j.get('ok'))
-			out['code'] = str(j.get('code') or '')
-		except Exception as e:
-			out['error'] = f'bad_json:{e}'
-	return out
+	for base in _DIAG_MIRRORS:
+		url = base.rstrip('/') + '/submit'
+		for relax in (False, True):
+			r = _http_fetch(url, post_json=payload, timeout=timeout, max_bytes=65536, relax_strict=relax)
+			out = {
+				'ok': False,
+				'status': r['status'],
+				'ms': r['ms'],
+				'error': r['error'],
+				'code': '',
+				'endpoint': url,
+				'relax_strict': relax,
+			}
+			if r['ok']:
+				try:
+					j = json.loads(r['data'].decode('utf-8'))
+					out['response'] = j
+					out['ok'] = bool(j.get('ok'))
+					out['code'] = str(j.get('code') or '')
+				except Exception as e:
+					out['error'] = f'bad_json:{e}'
+			attempts.append({k: out[k] for k in ('endpoint', 'relax_strict', 'ok', 'status', 'ms', 'error')})
+			last_out = out
+			last_out['attempts'] = attempts
+			if out['ok']:
+				return out
+			if relax or 'CERTIFICATE_VERIFY_FAILED' not in str(r.get('error', '')):
+				break
+	return last_out
 
 
 def _scan_nova_and_plugins(deep=True):
@@ -995,6 +1023,8 @@ def _collect_network_matrix():
 		'https://aio-worker3.workacc2026-oai.workers.dev/',
 		'https://aio-worker.workacc2026-oai.workers.dev/health',
 		'https://dht.pp.ua/',
+		'https://dht.pp.ua/diag/ping',
+		'https://dht.pp.ua/plugin/manifest.json',
 		_GITHUB_RAW_VER,
 		'https://apibay.org/q.php?q=ubuntu',
 		'https://nyaa.si/?page=rss&q=ubuntu',
@@ -1020,6 +1050,9 @@ def _collect_network_matrix():
 		if u.endswith('/probe.bin') and r['ok']:
 			out['sha_match'] = (r['sha256'] == r['headers'].get('x-probe-sha256', ''))
 		if not r['ok'] and 'CERTIFICATE_VERIFY_FAILED' in r.get('error', ''):
+			rr = _http_fetch(u, timeout=4.0, max_bytes=4096, relax_strict=True)
+			out['relaxed_strict_ok'] = rr['ok']
+			out['relaxed_strict_status'] = rr['status']
 			ri = _http_fetch(u, timeout=4.0, max_bytes=4096, insecure=True)
 			out['insecure_probe_ok'] = ri['ok']
 			out['insecure_probe_status'] = ri['status']
@@ -1093,7 +1126,7 @@ def _analyze_findings(env_info, nova_info, qbt_ini, aio_state, rt_info, net_info
 
 	if aio_state['files'].get('aio.py', {}).get('exists'):
 		if not aio_state['files'].get('__aio/core.py', {}).get('exists'):
-			findings.append('INSTALL_INCOMPLETE: __aio/core.py is missing (user likely did not run \\inst yet or download failed).')
+			findings.append('INSTALL_INCOMPLETE: __aio/core.py is missing (auto-install download failed or outdated aio.py).')
 		elif aio_state.get('core_check') and not aio_state['core_check'].get('sig_valid'):
 			findings.append('CRITICAL: __aio/core.py RSA signature verification FAILED.')
 
@@ -1127,6 +1160,8 @@ def _analyze_findings(env_info, nova_info, qbt_ini, aio_state, rt_info, net_info
 		ping = urls.get(_DIAG_WORKER + '/ping', {})
 		if ping and ping.get('ok') and abs(float(ping.get('clock_skew_sec', 0) or 0)) > 180:
 			findings.append(f'CLOCK_SKEW: System clock differs from server by {ping.get("clock_skew_sec")}s.')
+		if any('Missing Authority Key Identifier' in str(v.get('error', '')) for v in urls.values() if isinstance(v, dict)):
+			findings.append('TLS_STRICT_FAIL: Python OpenSSL VERIFY_X509_STRICT rejected certificate (Missing Authority Key Identifier).')
 
 	if not findings:
 		findings.append('OK: No obvious fatal blocker detected in plugin files or core probe; inspect full report for tracker details.')
